@@ -2186,6 +2186,46 @@ function renderSendButton() {
     : '<svg viewBox="0 0 16 16"><path d="M8 12.2V4.4M4.6 7.8L8 4.4l3.4 3.4"/></svg>';
 }
 
+// 内核上报的 usage 是「会话累计」快照：
+//   input_tokens 已包含 cache_read_input_tokens，且 total_tokens = input_tokens + output_tokens。
+// 上下文窗口实际占用的是「最后一回合的 prompt」，所以对累计序列取相邻差值；
+// 若某供应商给的是单次值（序列不单调递增），按原值处理。
+// 返回 used = 当前窗口占用，prompt = prompt 部分，cached = 其中命中缓存的部分，output = 该回合输出。
+function usageWindow(messages) {
+  const list = [];
+  for (const m of messages || []) {
+    const u = m && m.usage;
+    if (!u) continue;
+    const input = Number(u.input_tokens) || 0;
+    const cached = Number(u.cache_read_input_tokens) || 0;
+    const output = Number(u.output_tokens) || 0;
+    const total = Number(u.total_tokens) || 0;
+    if (!input && !cached && !output && !total) continue;
+    // total == input + output 说明 input 已含缓存，不能再叠加 cache_read；
+    // 没有 total 时按「input 未含缓存」处理（沿用旧口径，避免老供应商被算小）
+    list.push({ input, cached, output, cacheInInput: total > 0 && Math.abs(total - (input + output)) <= 1 });
+  }
+  if (!list.length) return { used: 0, prompt: 0, cached: 0, output: 0, cumulative: false };
+  let cumulative = list.length > 1;
+  for (let i = 1; i < list.length && cumulative; i++) {
+    if (list[i].input < list[i - 1].input || list[i].output < list[i - 1].output) cumulative = false;
+  }
+  const last = list[list.length - 1];
+  let promptIn = last.input;
+  let cached = last.cached;
+  let output = last.output;
+  if (cumulative) {
+    const prev = list[list.length - 2];
+    promptIn = Math.max(0, last.input - prev.input);
+    cached = Math.max(0, last.cached - prev.cached);
+    output = Math.max(0, last.output - prev.output);
+  }
+  // 完整 prompt = 输入 + 其中的缓存（缓存已含在 input 里时不能重复加）
+  const prompt = last.cacheInInput ? promptIn : promptIn + cached;
+  const used = prompt + output;
+  return { used, prompt, cached: Math.min(cached, prompt), output, cumulative };
+}
+
 function renderComposer() {
   renderComposerCommand();
   renderQueueChips();
@@ -2208,10 +2248,8 @@ function renderComposer() {
   if ($('chipEffort')) $('chipEffort').title = '模型思考强度：' + eff.label;
   $('cwdText').textContent = s && s.cwd ? shortPath(s.cwd, 40) : '选择目录';
   let tok = 0;
-  let lastUsage = null;
   for (const m of (s && s.messages) || []) {
     if (!m.usage) continue;
-    lastUsage = m.usage;
     tok +=
       Number(m.usage.total_tokens) ||
       (Number(m.usage.input_tokens) || 0) + (Number(m.usage.output_tokens) || 0);
@@ -2219,14 +2257,11 @@ function renderComposer() {
   const queued = ((state.queue && state.queue[s && s.id]) || []).length;
   const tokEl = $('tokensText');
   if (tokEl) {
-    // 窗口占用 = 最后一回合的 prompt 全量：input（未缓存）+ cache_read（缓存读取，同样占窗口）
-    // + output（会成为下一轮的输入）。内核 usage 为
-    // { input_tokens: 未缓存, output_tokens, cache_read_input_tokens }——漏 cache_read 会严重偏小。
-    const ctxTokens = lastUsage
-      ? (Number(lastUsage.input_tokens) || 0) +
-        (Number(lastUsage.cache_read_input_tokens) || 0) +
-        (Number(lastUsage.output_tokens) || 0)
-      : tok;
+    // 上下文窗口占用 = 最后一回合的 prompt（含命中缓存的部分）+ 该回合输出。
+    // 800 系列内核上报的是「会话累计」快照，直接相加会把整段会话算进去（曾显示 4.34M/1M），
+    // 由 usageWindow() 负责识别累计序列并取相邻差值。
+    const win = usageWindow(s && s.messages);
+    const ctxTokens = win.used || tok;
     const modelId = s && s.model;
     let limit = 0;
     if (modelId) {
@@ -14277,14 +14312,11 @@ function contextBreakdown(d, used) {
       .map((c) => ({ label: c.label, tok: Number(real[c.key]) || 0, color: c.color }))
       .filter((x) => x.tok > 0);
   }
-  // 估算：以 input_tokens 为对话主体，固定开销按经验占比分配，剩余归入对话消息。
-  const u = (() => {
-    const arr = ((state.current && state.current.messages) || [])
-      .filter((m) => m && m.usage).map((m) => m.usage);
-    return arr[arr.length - 1] || {};
-  })();
-  const inputTok = Number(u.input_tokens) || 0;
-  const cacheTok = Number(u.cache_read_input_tokens) || 0;
+  // 估算：以 usageWindow() 给出的「最后一回合 prompt」为对话主体，固定开销按经验占比分配，
+  // 剩余归入对话消息。缓存命中是 prompt 的子集，不再单独叠加（否则分段和会超过 used）。
+  const win = usageWindow(state.current && state.current.messages);
+  const inputTok = win.prompt;
+  const cacheTok = win.cached;
   const base = inputTok || used;
   const mcpCount = Array.isArray(state.mcpServers) ? state.mcpServers.length : 0;
   const cmdCount = Array.isArray(state.commands) ? state.commands.length : 0;
@@ -14300,8 +14332,12 @@ function contextBreakdown(d, used) {
   const fixedSum = out.reduce((a, x) => a + x.tok, 0);
   const msgTok = Math.max(0, base - fixedSum);
   if (msgTok > 0) out.push({ label: '对话消息', tok: msgTok, color: '#17a2b8' });
-  if (cacheTok > 0 && !out.some((x) => x.label === '缓存读取')) {
-    out.push({ label: '缓存读取', tok: cacheTok, color: '#64748b' });
+  if (cacheTok > 0) {
+    // 缓存命中属于对话消息的一部分，标注出来而不是另加一段
+    const idx = out.findIndex((x) => x.label === '对话消息');
+    const tag = '（含缓存 ' + fmtNum(cacheTok) + '）';
+    if (idx >= 0) out[idx].label += tag;
+    else out.push({ label: '对话消息' + tag, tok: msgTok, color: '#17a2b8' });
   }
   return out;
 }
