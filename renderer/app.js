@@ -5702,7 +5702,7 @@ function finishTurn(s, event) {
     // 预算触发点系统性滞后）。「besides」混入注释为历史遗留。
     const gv = goalOf(s);
     if (gv && gv.status === 'active' && msg && msg.usage) {
-      gv.tokensUsed = (gv.tokensUsed || 0) + goalUsageTokens(msg.usage);
+      gv.tokensUsed = (gv.tokensUsed || 0) + goalRoundTokens(s, msg);
       gv.timeUsedSeconds = (gv.timeUsedSeconds || 0) + Math.round((msg.duration || 0) / 1000);
     }
     // 用户可能在 150ms 延迟发送窗口之后才入队： besides 本轮 shift 出的 next，
@@ -6783,6 +6783,26 @@ function goalUsageTokens(usage) {
   );
 }
 
+// 单回合消耗：内核上报的 usage 是「会话累计」快照，直接取 total_tokens 会把整段会话
+// 重复计入每一轮，token 预算会被瞬间打满（表现为刚建 Goal 就「已受阻 · 预算已用完」）。
+// 这里与 usageWindow() 同口径：累计序列取与上一条 usage 的差值，单次值格式按原值。
+function goalRoundTokens(s, msg) {
+  if (!msg || !msg.usage) return 0;
+  const perTurn = goalUsageTokens(msg.usage);
+  const list = (s && s.messages) || [];
+  const idx = list.indexOf(msg);
+  if (idx > 0) {
+    for (let i = idx - 1; i >= 0; i--) {
+      const pu = list[i] && list[i].usage;
+      if (!pu) continue;
+      const prev = goalUsageTokens(pu);
+      if (prev > 0 && perTurn >= prev) return perTurn - prev;
+      break;
+    }
+  }
+  return perTurn;
+}
+
 function goalStateReminder(g) {
   const budget = g.tokenBudget === null || g.tokenBudget === undefined ? 'none' : String(g.tokenBudget);
   // 提醒文本发给内核（英文口径）：cap 数值化，无上限时 unbounded（与 goalContinuationPrompt 一致）
@@ -7692,7 +7712,7 @@ function startGoalVerify(s) {
 function accountGoalRound(s, msg, gctx) {
   const g = goalOf(s);
   if (!g) return;
-  const tokens = goalUsageTokens(msg && msg.usage);
+  const tokens = goalRoundTokens(s, msg);
   const entry = (g.rounds || []).find((x) => x.n === gctx.round);
   if (entry) {
     entry.tokens = tokens;
